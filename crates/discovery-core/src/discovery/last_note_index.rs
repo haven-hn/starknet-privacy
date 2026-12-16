@@ -93,7 +93,7 @@ pub async fn find_last_note_index<S: IViews>(
         &mut cache,
     )
     .await?;
-    budget.reclaim((max_bisect_steps - bisect_step_count) * COST_NOTE_PROBING);
+    budget.reclaim(max_bisect_steps.saturating_sub(bisect_step_count) * COST_NOTE_PROBING);
     cursor.total_n_notes = Some(boundary + 1);
     Ok((cache, false))
 }
@@ -111,18 +111,44 @@ async fn bisect_boundary<S: IViews>(
     mut upper_bound: u64,
     cache: &mut HashMap<u64, (Felt, StorageResult)>,
 ) -> Result<(u64, usize), DiscoveryError> {
+    // Haven fork: k-ary search. Each round reads up to BISECT_FANOUT evenly
+    // spaced indices in one batch instead of one index per round trip: a
+    // subchannel of ~200 notes takes 2 round trips instead of ~7, at the cost
+    // of reading up to BISECT_FANOUT slots per round instead of 1.
+    // `step_count` is the number of binary steps the same narrowing is worth
+    // (rounded up), so the caller's budget accounting keeps its meaning.
+    const BISECT_FANOUT: u64 = 16;
     let mut step_count = 0;
     while lower_bound + 1 < upper_bound {
-        let mid = lower_bound + (upper_bound - lower_bound) / 2;
-        let note_id = compute_note_id(channel_key, token, mid);
-        step_count += 1;
-        let result = pool.get_note_with_block(note_id).await?;
-        if result.value != Felt::ZERO {
-            cache.insert(mid, (note_id, result));
-            lower_bound = mid;
+        let gap = upper_bound - lower_bound;
+        let points: Vec<u64> = if gap - 1 <= BISECT_FANOUT {
+            (lower_bound + 1..upper_bound).collect()
         } else {
-            upper_bound = mid;
+            (1..=BISECT_FANOUT)
+                .map(|i| lower_bound + gap * i / (BISECT_FANOUT + 1))
+                .collect()
+        };
+        let note_ids: Vec<Felt> = points
+            .iter()
+            .map(|&idx| compute_note_id(channel_key, token, idx))
+            .collect();
+        let results = pool.get_notes_batch_with_block(&note_ids).await?;
+        let mut new_lower = lower_bound;
+        let mut new_upper = upper_bound;
+        for ((&idx, note_id), result) in points.iter().zip(note_ids).zip(results) {
+            if result.value != Felt::ZERO {
+                cache.insert(idx, (note_id, result));
+                new_lower = idx;
+            } else {
+                new_upper = idx;
+                break;
+            }
         }
+        // ceil(log2(narrowing)), at least 1.
+        let narrowed = (gap / (new_upper - new_lower).max(1)).max(2);
+        step_count += (u64::BITS - (narrowed - 1).leading_zeros()) as usize;
+        lower_bound = new_lower;
+        upper_bound = new_upper;
     }
     Ok((lower_bound, step_count))
 }
