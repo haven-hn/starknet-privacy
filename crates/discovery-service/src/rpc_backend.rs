@@ -1,6 +1,11 @@
 //! RPC-based implementation of the storage interface and chain state.
 
+use std::cell::Cell;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use discovery_core::events_backend::RawEventAccess;
@@ -17,8 +22,8 @@ use starknet_core::types::{
 };
 use starknet_providers::{
     jsonrpc::{
-        HttpTransport, HttpTransportError, JsonRpcClient, JsonRpcMethod, JsonRpcResponse,
-        JsonRpcTransport,
+        HttpTransport, HttpTransportError, JsonRpcClient, JsonRpcError, JsonRpcMethod,
+        JsonRpcResponse, JsonRpcTransport,
     },
     Provider, ProviderError, ProviderRequestData, ProviderResponseData,
 };
@@ -44,6 +49,9 @@ pub enum RpcBackendError {
     /// Unexpected response type from batch request.
     #[error("unexpected response type from batch request")]
     UnexpectedResponseType,
+    /// Haven fork: the configured URL list is empty.
+    #[error("no RPC URL configured")]
+    NoUrl,
     /// A zero request limit would leave the backend unable to issue any call.
     #[error("max_concurrent_requests must be greater than zero")]
     InvalidMaxConcurrentRequests,
@@ -55,36 +63,135 @@ impl From<RpcBackendError> for StorageError {
     }
 }
 
-/// [`JsonRpcTransport`] wrapper that caps how many JSON-RPC calls may be in
-/// flight against the node at any moment.
+/// Haven fork: round trips a throttled request gets in all, the first included.
+const MAX_ATTEMPTS: usize = 3;
+
+/// Haven fork: the wait before the second attempt on an endpoint already
+/// tried; it doubles each time, with jitter (half of it, plus a random part
+/// of the other half), so callers throttled together do not come back together.
+const BACKOFF_BASE: Duration = Duration::from_millis(200);
+
+/// Haven fork: one endpoint of the list (one Alchemy key), with its own cap on
+/// the round trips in flight.
+struct Endpoint {
+    transport: HttpTransport,
+    permits: Semaphore,
+}
+
+/// [`JsonRpcTransport`] over one or more endpoints of the same provider that
+/// caps how many JSON-RPC calls may be in flight against each at any moment.
 ///
 /// Must stay at the transport layer: a `reqwest` connector layer gates only
 /// connection establishment, so requests served by a pooled connection bypass it.
 ///
 /// A permit covers exactly one HTTP round trip, so multi-round-trip operations
 /// (`starknet_getEvents` pagination, chunked batch reads) release between calls.
+///
+/// Haven fork: requests go round-robin over the endpoints, so the open round
+/// trips add up to the sum of the per-endpoint caps. A throttled answer (Alchemy
+/// answers HTTP 200 with a JSON-RPC error 429 per throttled item, see
+/// [`is_throttled`]) is sent again, up to [`MAX_ATTEMPTS`] round trips: a fresh
+/// request moves to the next endpoint, a page of a `starknet_getEvents` scan
+/// stays on the endpoint its scan started on ([`PINNED_ENDPOINT`]), since its
+/// continuation token means nothing elsewhere. Only the throttled items of a
+/// batch are sent again.
 struct LimitedTransport {
-    transport: HttpTransport,
-    request_permits: Semaphore,
+    endpoints: Vec<Endpoint>,
+    next: AtomicUsize,
+}
+
+tokio::task_local! {
+    /// Haven fork: inside a `starknet_getEvents` scan, the endpoint its first
+    /// page was answered by.
+    static PINNED_ENDPOINT: Cell<Option<usize>>;
 }
 
 impl LimitedTransport {
-    /// Wraps `transport`, allowing at most `max_concurrent_requests` outbound
-    /// JSON-RPC calls at a time.
-    fn new(transport: HttpTransport, max_concurrent_requests: usize) -> Self {
+    /// One endpoint per transport, each allowing at most
+    /// `max_concurrent_requests` outbound JSON-RPC calls at a time.
+    fn new(transports: Vec<HttpTransport>, max_concurrent_requests: usize) -> Self {
         Self {
-            transport,
-            request_permits: Semaphore::new(max_concurrent_requests),
+            endpoints: transports
+                .into_iter()
+                .map(|transport| Endpoint {
+                    transport,
+                    permits: Semaphore::new(max_concurrent_requests),
+                })
+                .collect(),
+            next: AtomicUsize::new(0),
         }
     }
 
-    /// Takes a permit for one outbound round trip. `request_permits` is private
-    /// and never closed, so acquiring cannot fail.
-    async fn acquire_request_permit(&self) -> SemaphorePermit<'_> {
-        self.request_permits
+    /// The endpoint the current scan is pinned to, if any.
+    fn pinned() -> Option<usize> {
+        PINNED_ENDPOINT.try_with(Cell::get).ok().flatten()
+    }
+
+    /// Pins the current scan, if any and not pinned yet, to `index`.
+    fn pin(index: usize) {
+        let _ = PINNED_ENDPOINT.try_with(|pinned| {
+            if pinned.get().is_none() {
+                pinned.set(Some(index));
+            }
+        });
+    }
+
+    /// Takes a permit for one outbound round trip: on `endpoint` when given,
+    /// else on the first endpoint with a free permit, round-robin from the next
+    /// in turn, waiting on that one when none is free. Permits are private and
+    /// never closed, so acquiring cannot fail.
+    async fn acquire(&self, endpoint: Option<usize>) -> (usize, SemaphorePermit<'_>) {
+        let count = self.endpoints.len();
+        let start = match endpoint {
+            Some(index) => index,
+            None => {
+                let start = self.next.fetch_add(1, Ordering::Relaxed) % count;
+                for offset in 0..count {
+                    let index = (start + offset) % count;
+                    if let Ok(permit) = self.endpoints[index].permits.try_acquire() {
+                        return (index, permit);
+                    }
+                }
+                start
+            }
+        };
+        let permit = self.endpoints[start]
+            .permits
             .acquire()
             .await
-            .expect("request permits are never closed")
+            .expect("request permits are never closed");
+        (start, permit)
+    }
+
+    /// Where attempt `attempt + 1` goes after `index` throttled attempt
+    /// `attempt`, waiting first when that endpoint was already tried.
+    async fn after_throttle(&self, pinned: Option<usize>, index: usize, attempt: usize) -> usize {
+        let count = self.endpoints.len();
+        let next = pinned.unwrap_or((index + 1) % count);
+        if pinned.is_some() || attempt >= count {
+            let backoff = BACKOFF_BASE * (1u32 << (attempt - 1));
+            let half = backoff.as_millis() as u64 / 2;
+            let jitter = RandomState::new().hash_one(attempt) % (half + 1);
+            tokio::time::sleep(Duration::from_millis(half + jitter)).await;
+        }
+        next
+    }
+}
+
+/// Haven fork: a JSON-RPC error that says the provider throttled the call.
+/// Alchemy: code 429, "Your app has exceeded its compute units per second
+/// capacity", inside an HTTP 200 answer (measured 16/12 on single calls and on
+/// each throttled item of a batch).
+fn is_throttled(error: &JsonRpcError) -> bool {
+    error.code == 429 || error.message.contains("compute units per second")
+}
+
+/// Haven fork: a `reqwest` error prints the URL it failed on, and the URL of
+/// an Alchemy endpoint carries its key; it never reaches an error message.
+fn without_url(error: HttpTransportError) -> HttpTransportError {
+    match error {
+        HttpTransportError::Reqwest(error) => HttpTransportError::Reqwest(error.without_url()),
+        other => other,
     }
 }
 
@@ -101,18 +208,42 @@ impl JsonRpcTransport for LimitedTransport {
         P: Serialize + Send + Sync,
         R: DeserializeOwned + Send,
     {
-        let _permit = self.acquire_request_permit().await;
-        // Haven fork: time each round trip (target `rpc_timing`, debug level).
-        let started = std::time::Instant::now();
-        let result = self.transport.send_request(method, params).await;
-        tracing::debug!(
-            target: "rpc_timing",
-            batch = 1usize,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            ok = result.is_ok(),
-            "rpc round trip"
-        );
-        result
+        let pinned = Self::pinned();
+        let mut endpoint = pinned;
+        let mut attempt = 1;
+        loop {
+            let (index, permit) = self.acquire(endpoint).await;
+            // Haven fork: time each round trip (target `rpc_timing`, debug level).
+            let started = Instant::now();
+            let result = self.endpoints[index]
+                .transport
+                .send_request(method, &params)
+                .await
+                .map_err(without_url);
+            drop(permit);
+            let throttled = matches!(
+                &result,
+                Ok(JsonRpcResponse::Error { error, .. }) if is_throttled(error)
+            );
+            tracing::debug!(
+                target: "rpc_timing",
+                batch = 1usize,
+                endpoint = index,
+                attempt,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                ok = result.is_ok() && !throttled,
+                throttled,
+                "rpc round trip"
+            );
+            if !throttled || attempt == MAX_ATTEMPTS {
+                if !throttled && result.is_ok() {
+                    Self::pin(index);
+                }
+                return result;
+            }
+            endpoint = Some(self.after_throttle(pinned, index, attempt).await);
+            attempt += 1;
+        }
     }
 
     async fn send_requests<R>(
@@ -122,18 +253,82 @@ impl JsonRpcTransport for LimitedTransport {
     where
         R: AsRef<[ProviderRequestData]> + Send + Sync,
     {
-        let _permit = self.acquire_request_permit().await;
-        let batch = requests.as_ref().len();
-        let started = std::time::Instant::now();
-        let result = self.transport.send_requests(requests).await;
-        tracing::debug!(
-            target: "rpc_timing",
-            batch,
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            ok = result.is_ok(),
-            "rpc round trip"
-        );
-        result
+        let requests = requests.as_ref();
+        let pinned = Self::pinned();
+        let mut endpoint = pinned;
+        // Haven fork: the latest answer to each request; only the throttled
+        // ones go out again.
+        let mut answers: Vec<Option<JsonRpcResponse<serde_json::Value>>> =
+            vec![None; requests.len()];
+        let mut pending: Vec<usize> = (0..requests.len()).collect();
+        let mut attempt = 1;
+        loop {
+            let batch: Vec<ProviderRequestData> =
+                pending.iter().map(|&i| requests[i].clone()).collect();
+            let (index, permit) = self.acquire(endpoint).await;
+            let started = Instant::now();
+            let result = self.endpoints[index]
+                .transport
+                .send_requests(batch.as_slice())
+                .await
+                .map_err(without_url);
+            drop(permit);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let answered = match result {
+                Ok(answered) => answered,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "rpc_timing",
+                        batch = batch.len(),
+                        endpoint = index,
+                        attempt,
+                        elapsed_ms,
+                        ok = false,
+                        throttled = false,
+                        "rpc round trip"
+                    );
+                    return Err(error);
+                }
+            };
+            // A node that leaves some ids unanswered gets its answer as is,
+            // as before: the items can no longer be told apart.
+            if answered.len() != batch.len() {
+                if attempt == 1 {
+                    return Ok(answered);
+                }
+                break;
+            }
+            for (&i, answer) in pending.iter().zip(answered) {
+                answers[i] = Some(answer);
+            }
+            pending.retain(|&i| {
+                matches!(
+                    &answers[i],
+                    Some(JsonRpcResponse::Error { error, .. }) if is_throttled(error)
+                )
+            });
+            tracing::debug!(
+                target: "rpc_timing",
+                batch = batch.len(),
+                endpoint = index,
+                attempt,
+                elapsed_ms,
+                ok = pending.is_empty(),
+                throttled = !pending.is_empty(),
+                throttled_items = pending.len(),
+                "rpc round trip"
+            );
+            if pending.is_empty() {
+                Self::pin(index);
+                break;
+            }
+            if attempt == MAX_ATTEMPTS {
+                break;
+            }
+            endpoint = Some(self.after_throttle(pinned, index, attempt).await);
+            attempt += 1;
+        }
+        Ok(answers.into_iter().flatten().collect())
     }
 }
 
@@ -180,7 +375,12 @@ impl RpcBackend {
             return Err(RpcBackendError::InvalidMaxConcurrentRequests);
         }
 
-        let rpc_url = Url::parse(&config.url).map_err(RpcBackendError::InvalidUrl)?;
+        // Haven fork: `url` may list several endpoints of the same provider
+        // (several Alchemy keys), comma-separated; one URL is a list of one.
+        let urls = config.urls();
+        if urls.is_empty() {
+            return Err(RpcBackendError::NoUrl);
+        }
 
         let client = reqwest::Client::builder()
             .connect_timeout(config.connect_timeout)
@@ -189,10 +389,15 @@ impl RpcBackend {
             .build()
             .map_err(RpcBackendError::HttpClientBuild)?;
 
-        let transport = LimitedTransport::new(
-            HttpTransport::new_with_client(rpc_url, client),
-            config.max_concurrent_requests,
-        );
+        let transports = urls
+            .iter()
+            .map(|url| {
+                Url::parse(url)
+                    .map(|url| HttpTransport::new_with_client(url, client.clone()))
+                    .map_err(RpcBackendError::InvalidUrl)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let transport = LimitedTransport::new(transports, config.max_concurrent_requests);
         let provider = JsonRpcClient::new(transport);
 
         Ok(Self {
@@ -497,7 +702,24 @@ impl RpcSnapshot {
 
     /// One serial `starknet_getEvents` scan of a window, following the node's
     /// continuation tokens until the window is exhausted.
+    ///
+    /// Haven fork: the scan's pages all go to the endpoint that answered its
+    /// first page; a continuation token is only valid there.
     async fn scan_events(
+        &self,
+        keys: &Option<Vec<Vec<Felt>>>,
+        from_block: BlockId,
+        to_block: BlockId,
+    ) -> Result<Vec<EmittedEvent>, StorageError> {
+        PINNED_ENDPOINT
+            .scope(
+                Cell::new(None),
+                self.scan_events_pinned(keys, from_block, to_block),
+            )
+            .await
+    }
+
+    async fn scan_events_pinned(
         &self,
         keys: &Option<Vec<Vec<Felt>>>,
         from_block: BlockId,

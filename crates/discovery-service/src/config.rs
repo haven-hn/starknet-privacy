@@ -37,7 +37,11 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct RpcConfig {
+    /// The node's JSON-RPC URL. Haven fork: or several, comma-separated, all
+    /// of the same provider and RPC version (several Alchemy keys): requests
+    /// go round-robin, and a throttled one moves to the next key.
     pub url: String,
+    /// Round trips in flight at once, per URL.
     pub max_concurrent_requests: usize,
     #[serde(deserialize_with = "deserialize_secs")]
     pub connect_timeout: Duration,
@@ -59,6 +63,17 @@ pub struct RpcConfig {
     /// Haven fork: how many segments of one window are read at once. Each
     /// round trip still takes a permit of `max_concurrent_requests`.
     pub event_scan_parallelism: usize,
+}
+
+impl RpcConfig {
+    /// Haven fork: the URLs `url` lists (one when it holds a single URL).
+    pub fn urls(&self) -> Vec<&str> {
+        self.url
+            .split(',')
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .collect()
+    }
 }
 
 impl Default for RpcConfig {
@@ -578,11 +593,21 @@ host = "127.0.0.1:8080"
     #[test]
     fn test_build_configs_preserves_budget_above_minimum() {
         let mut config = ServiceConfig::default();
-        config.limits.server_budget = 200;
+        let above = min_server_budget(config.limits.cursor_limits.max_note_log_index) + 1;
+        config.limits.server_budget = above;
 
         let (_, _, api, _) = config.build_configs();
 
-        assert_eq!(api.validation_limits.server_budget, 200);
+        assert_eq!(api.validation_limits.server_budget, above);
+    }
+
+    #[test]
+    fn test_rpc_url_lists_one_or_several_endpoints() {
+        let mut rpc = RpcConfig::default();
+        rpc.url = "http://a".to_string();
+        assert_eq!(rpc.urls(), vec!["http://a"]);
+        rpc.url = " http://a , http://b,, ".to_string();
+        assert_eq!(rpc.urls(), vec!["http://a", "http://b"]);
     }
 
     #[test]
@@ -591,13 +616,13 @@ host = "127.0.0.1:8080"
         config.rpc.url = "http://custom:9999".to_string();
         config.indexer.connect_timeout = Duration::from_secs(42);
         config.api.host = "0.0.0.0:3000".to_string();
-        config.limits.server_budget = 200;
+        config.limits.server_budget = 2_000;
 
         let (_rpc, idx, api, _) = config.build_configs();
 
         assert_eq!(idx.connect_timeout, Duration::from_secs(42));
         assert_eq!(api.host, "0.0.0.0:3000");
-        assert_eq!(api.validation_limits.server_budget, 200);
+        assert_eq!(api.validation_limits.server_budget, 2_000);
     }
 
     #[test]
