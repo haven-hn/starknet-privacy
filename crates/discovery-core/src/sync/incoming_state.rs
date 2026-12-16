@@ -12,7 +12,9 @@ use starknet_types_core::felt::Felt;
 use tracing::{debug, instrument, trace};
 
 use crate::discovery::incoming_channels::{discover_incoming_channels_paginated, IncomingChannel};
-use crate::discovery::notes::{discover_notes_paginated, DecryptedNote};
+use crate::discovery::notes::{
+    discover_notes_paginated, spent_among, take_recheck, DecryptedNote,
+};
 use crate::discovery::subchannels::discover_subchannels_paginated;
 use crate::discovery::DiscoveryError;
 use crate::discovery::{ChannelCursor, CursorLimits, DiscoveryCursor, SubchannelCursor};
@@ -239,7 +241,35 @@ async fn process_subchannel<S: IViews>(
     max_note_log_index: u32,
     budget: &IoBudget,
 ) -> Result<ProcessSubchannelResult, DiscoveryError> {
+    // Haven fork: the held notes the client asks to recheck. Without the
+    // budget for them nothing else runs on this page, so the answer never
+    // completes without them.
+    let recheck = match take_recheck(&mut cursor, budget) {
+        Some(Err(())) => {
+            return Ok(ProcessSubchannelResult {
+                token,
+                notes: Vec::new(),
+                cursor,
+            })
+        }
+        Some(Ok(indexes)) => Some(indexes),
+        None => None,
+    };
+    let spent = async {
+        match &recheck {
+            Some(indexes) => {
+                spent_among(pool, channel_key, token, indexes, viewing_key)
+                    .await
+                    .map(Some)
+            }
+            None => Ok(None),
+        }
+    };
+
     if cursor.note_discovery_complete {
+        if let Some(spent) = spent.await? {
+            cursor.spent_indexes = Some(spent);
+        }
         return Ok(ProcessSubchannelResult {
             token,
             notes: Vec::new(),
@@ -247,7 +277,8 @@ async fn process_subchannel<S: IViews>(
         });
     }
 
-    let notes = discover_notes_paginated(
+    // The recheck and the scan run side by side: one round trip, not two.
+    let scan = discover_notes_paginated(
         pool,
         channel_key,
         token,
@@ -255,8 +286,11 @@ async fn process_subchannel<S: IViews>(
         viewing_key,
         max_note_log_index,
         budget,
-    )
-    .await?;
+    );
+    let (spent, notes) = futures::future::try_join(spent, scan).await?;
+    if let Some(spent) = spent {
+        cursor.spent_indexes = Some(spent);
+    }
 
     Ok(ProcessSubchannelResult {
         token,
@@ -447,5 +481,135 @@ mod tests {
             0,
             "step 5: note discovered but spent (filtered out)"
         );
+    }
+
+    /// Haven fork: a resumed subchannel cursor with `recheck_indexes` gets
+    /// back which of them are spent, read by the service in one batch, and
+    /// the scan still runs from where the cursor stands.
+    mod recheck {
+        use super::super::*;
+        use crate::privacy_pool::hashes::{compute_note_id, compute_nullifier};
+        use crate::privacy_pool::storage_slots;
+        use crate::storage_backend::MockBackend;
+
+        const TK: Felt = Felt::from_hex_unchecked("0x67890");
+
+        fn keys() -> (SecretFelt, SecretFelt) {
+            (
+                SecretFelt::new(Felt::from_hex_unchecked("0x12345")),
+                SecretFelt::new(Felt::from_hex_unchecked("0xabc")),
+            )
+        }
+
+        /// Notes at `0..count`; the ones in `spent` have their nullifier.
+        fn pool(count: u64, spent: &[u64]) -> MockBackend {
+            let (channel_key, viewing_key) = keys();
+            let mut backend = MockBackend::empty();
+            for i in 0..count {
+                let id = compute_note_id(&channel_key, TK, i);
+                backend.insert(storage_slots::notes(id), Felt::from(1000u64 + i));
+            }
+            for &i in spent {
+                let nul = compute_nullifier(&channel_key, TK, i, &viewing_key);
+                backend.insert(storage_slots::nullifiers(nul), Felt::ONE);
+            }
+            backend
+        }
+
+        async fn run(
+            backend: &MockBackend,
+            cursor: SubchannelCursor,
+            budget: &IoBudget,
+        ) -> ProcessSubchannelResult {
+            let (channel_key, viewing_key) = keys();
+            process_subchannel(backend, &channel_key, TK, cursor, &viewing_key, 30, budget)
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn answers_which_held_notes_are_spent_and_reads_on() {
+            // Held: 1, 3, 4 (read up to 5). Since: 3 spent, notes 5 and 6 written.
+            let backend = pool(7, &[0, 2, 3]);
+            let cursor = SubchannelCursor {
+                last_note_index: Some(4),
+                total_n_notes: Some(5),
+                recheck_indexes: Some(vec![4, 1, 3, 3]),
+                ..Default::default()
+            };
+            let result = run(&backend, cursor, &IoBudget::new(1000)).await;
+
+            assert_eq!(result.cursor.spent_indexes, Some(vec![3]));
+            assert_eq!(result.cursor.recheck_indexes, None);
+            let found: Vec<u64> = result.notes.iter().map(|n| n.index).collect();
+            assert_eq!(found, vec![5, 6], "only the notes past the floor");
+            assert_eq!(result.cursor.total_n_notes, Some(7));
+            assert!(result.cursor.note_discovery_complete);
+        }
+
+        #[tokio::test]
+        async fn answers_an_empty_list_when_nothing_held_was_spent() {
+            let backend = pool(3, &[]);
+            let cursor = SubchannelCursor {
+                last_note_index: Some(2),
+                total_n_notes: Some(3),
+                recheck_indexes: Some(vec![0, 1, 2]),
+                ..Default::default()
+            };
+            let result = run(&backend, cursor, &IoBudget::new(1000)).await;
+            assert_eq!(result.cursor.spent_indexes, Some(vec![]));
+            assert!(result.notes.is_empty());
+        }
+
+        #[tokio::test]
+        async fn without_the_field_answers_as_before() {
+            let backend = pool(3, &[1]);
+            let cursor = SubchannelCursor {
+                last_note_index: Some(0),
+                ..Default::default()
+            };
+            let result = run(&backend, cursor, &IoBudget::new(1000)).await;
+            assert_eq!(result.cursor.spent_indexes, None);
+            let found: Vec<u64> = result.notes.iter().map(|n| n.index).collect();
+            assert_eq!(found, vec![2]);
+        }
+
+        #[tokio::test]
+        async fn a_budget_short_of_the_recheck_leaves_it_for_the_next_page() {
+            let backend = pool(3, &[]);
+            let cursor = SubchannelCursor {
+                last_note_index: Some(2),
+                total_n_notes: Some(3),
+                recheck_indexes: Some(vec![0, 1, 2]),
+                ..Default::default()
+            };
+            let result = run(&backend, cursor, &IoBudget::new(2)).await;
+            assert_eq!(result.cursor.recheck_indexes, Some(vec![0, 1, 2]));
+            assert_eq!(result.cursor.spent_indexes, None);
+            assert!(!result.cursor.note_discovery_complete);
+        }
+
+        #[tokio::test]
+        async fn rechecks_a_subchannel_already_complete() {
+            let backend = pool(2, &[0]);
+            let cursor = SubchannelCursor {
+                note_discovery_complete: true,
+                last_note_index: Some(1),
+                total_n_notes: Some(2),
+                recheck_indexes: Some(vec![0, 1]),
+                ..Default::default()
+            };
+            let result = run(&backend, cursor, &IoBudget::new(1000)).await;
+            assert_eq!(result.cursor.spent_indexes, Some(vec![0]));
+        }
+
+        #[test]
+        fn the_fields_are_optional_on_the_wire() {
+            let old: SubchannelCursor =
+                serde_json::from_str(r#"{"last_note_index":4,"total_n_notes":5}"#).unwrap();
+            assert_eq!(old.recheck_indexes, None);
+            let out = serde_json::to_string(&old).unwrap();
+            assert!(!out.contains("recheck") && !out.contains("spent"));
+        }
     }
 }

@@ -140,6 +140,19 @@ pub struct SubchannelCursor {
     /// `None` = not yet probed. `Some(0)` = empty. `Some(n)` = notes at indices 0..n-1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_n_notes: Option<u64>,
+
+    /// Haven fork: indexes of notes the client already holds as unspent,
+    /// below where this read starts. The service checks their nullifiers in
+    /// one batch and answers in `spent_indexes`, then clears this field.
+    /// Absent = today's behaviour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recheck_indexes: Option<Vec<u64>>,
+
+    /// Haven fork: which of the `recheck_indexes` are spent. Present (possibly
+    /// empty) only once the service rechecked them, so a client reads its
+    /// presence as support for the recheck.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spent_indexes: Option<Vec<u64>>,
 }
 
 impl SubchannelCursor {

@@ -157,6 +157,52 @@ pub async fn discover_notes_paginated<S: IViews>(
     Ok(notes)
 }
 
+/// Haven fork: the most indexes one subchannel cursor may ask to recheck.
+pub const MAX_RECHECK_INDEXES: usize = 1024;
+
+/// Haven fork: the indexes a client sent in `recheck_indexes`, taken out of
+/// the cursor with the budget their nullifier batch costs. `None` when there
+/// is nothing to recheck; `Some(Err(()))` when the budget does not cover them
+/// (they stay in the cursor for the next page).
+pub fn take_recheck(
+    cursor: &mut SubchannelCursor,
+    budget: &IoBudget,
+) -> Option<Result<Vec<u64>, ()>> {
+    let mut indexes = cursor.recheck_indexes.take()?;
+    indexes.sort_unstable();
+    indexes.dedup();
+    if !budget.consume(indexes.len() * COST_NOTE_PROBING) {
+        cursor.recheck_indexes = Some(indexes);
+        return Some(Err(()));
+    }
+    Some(Ok(indexes))
+}
+
+/// Haven fork: which of `indexes` (notes the client holds as unspent) are
+/// spent, from one nullifier batch read inside the service, so the client
+/// never asks a node about its own nullifiers.
+pub async fn spent_among<S: IViews>(
+    pool: &S,
+    channel_key: &SecretFelt,
+    token: Felt,
+    indexes: &[u64],
+    private_key: &SecretFelt,
+) -> Result<Vec<u64>, DiscoveryError> {
+    if indexes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let nullifiers: Vec<_> = indexes
+        .iter()
+        .map(|&i| compute_nullifier(channel_key, token, i, private_key))
+        .collect();
+    let spent = pool.nullifier_exists_batch(&nullifiers).await?;
+    Ok(indexes
+        .iter()
+        .zip(spent)
+        .filter_map(|(&i, spent)| spent.then_some(i))
+        .collect())
+}
+
 /// Linear scan of notes in `start_index..=end_index`.
 ///
 /// Consumes as many notes as the budget allows in a single pass. The RPC

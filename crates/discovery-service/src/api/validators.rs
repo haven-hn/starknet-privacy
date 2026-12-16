@@ -123,6 +123,27 @@ pub fn validate_cursor(
         )?;
 
         for subchannel_cursor in channel_cursor.subchannels.values() {
+            // Haven fork: the held notes a client asks to recheck.
+            if let Some(recheck) = &subchannel_cursor.recheck_indexes {
+                validate_bound(
+                    recheck.len(),
+                    discovery_core::discovery::notes::MAX_RECHECK_INDEXES,
+                    "subchannel recheck_indexes",
+                )?;
+                if let Some(&index) = recheck.iter().find(|&&index| index >= max_notes) {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        ApiErrorResponse::new(
+                            error_codes::INVALID_REQUEST,
+                            format!(
+                                "recheck index {} exceeds maximum valid index {}",
+                                index,
+                                max_notes - 1
+                            ),
+                        ),
+                    ));
+                }
+            }
             if let Some(total_n_notes) = subchannel_cursor.total_n_notes {
                 if total_n_notes > max_notes {
                     return Err((
@@ -452,6 +473,42 @@ mod tests {
         let (status, error) = result.unwrap_err();
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(error.error.message.contains("last_note_index"));
+    }
+
+    fn cursor_with_recheck(indexes: Vec<u64>) -> DiscoveryCursor {
+        let mut cursor = DiscoveryCursor::default();
+        let mut channel_cursor = ChannelCursor {
+            channel_key: SecretFelt::new(Felt::ZERO),
+            subchannel_discovery_complete: false,
+            last_subchannel_index: None,
+            subchannels: Default::default(),
+        };
+        channel_cursor.subchannels.insert(
+            Felt::ONE,
+            SubchannelCursor {
+                recheck_indexes: Some(indexes),
+                ..Default::default()
+            },
+        );
+        cursor.channels.insert(Felt::ONE, channel_cursor);
+        cursor
+    }
+
+    #[test]
+    fn test_cursor_recheck_indexes_bounds() {
+        let limits = ValidationLimits::default();
+        let max = discovery_core::discovery::notes::MAX_RECHECK_INDEXES;
+        assert!(validate_cursor(&cursor_with_recheck((0..max as u64).collect()), &limits).is_ok());
+
+        let (status, error) =
+            validate_cursor(&cursor_with_recheck((0..=max as u64).collect()), &limits).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.error.message.contains("recheck_indexes"));
+
+        let max_notes = 1u64 << limits.cursor_limits.max_note_log_index;
+        let (_, error) =
+            validate_cursor(&cursor_with_recheck(vec![max_notes]), &limits).unwrap_err();
+        assert!(error.error.message.contains("recheck index"));
     }
 
     #[test]
