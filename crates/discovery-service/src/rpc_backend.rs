@@ -314,12 +314,16 @@ impl RawStorageAccess for RpcSnapshot {
             return Ok(vec![self.read_slot(slots[0]).await?]);
         }
 
-        let mut results = Vec::with_capacity(slots.len());
-        for chunk in slots.chunks(self.backend.inner.max_batch_size) {
-            let chunk_results = self.batch_read(chunk).await?;
-            results.extend(chunk_results);
-        }
-        Ok(results)
+        // Haven fork: chunks go out concurrently instead of one after the other.
+        // The transport semaphore (`max_concurrent_requests`) still caps how
+        // many are in flight across the whole process.
+        let chunks = futures::future::try_join_all(
+            slots
+                .chunks(self.backend.inner.max_batch_size)
+                .map(|chunk| self.batch_read(chunk)),
+        )
+        .await?;
+        Ok(chunks.into_iter().flatten().collect())
     }
 
     async fn read_slots_with_block(
@@ -330,12 +334,14 @@ impl RawStorageAccess for RpcSnapshot {
             return Ok(vec![]);
         }
 
-        let mut results = Vec::with_capacity(slots.len());
-        for chunk in slots.chunks(self.backend.inner.max_batch_size) {
-            let chunk_results = self.batch_read_with_block(chunk).await?;
-            results.extend(chunk_results);
-        }
-        Ok(results)
+        // Haven fork: concurrent chunks, as in `read_slots`.
+        let chunks = futures::future::try_join_all(
+            slots
+                .chunks(self.backend.inner.max_batch_size)
+                .map(|chunk| self.batch_read_with_block(chunk)),
+        )
+        .await?;
+        Ok(chunks.into_iter().flatten().collect())
     }
 }
 

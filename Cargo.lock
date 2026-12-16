@@ -709,6 +709,7 @@ dependencies = [
  "dotenv",
  "expect-test",
  "flate2",
+ "futures",
  "hex",
  "http-body-util",
  "libc",
