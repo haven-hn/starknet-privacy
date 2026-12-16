@@ -33,7 +33,8 @@ pub fn boundary_budget(max_note_log_index: u32) -> usize {
 
 /// Finds the last note index via atomic exponential probe + bisection.
 ///
-/// When `cursor.total_n_notes` is already cached, returns immediately.
+/// When `cursor.total_n_notes` is cached and the scan has not reached it,
+/// returns immediately; once the scan reached it, probes on from there.
 /// Otherwise, budget is allocated atomically: consumes [`boundary_budget`]
 /// upfront, then reclaims unused units after completion. Either completes
 /// fully or makes no progress (budget too small).
@@ -53,16 +54,23 @@ pub async fn find_last_note_index<S: IViews>(
     max_note_log_index: u32,
     budget: &IoBudget,
 ) -> Result<(HashMap<u64, (Felt, StorageResult)>, bool), DiscoveryError> {
-    if cursor.total_n_notes.is_some() {
-        return Ok((HashMap::new(), false));
-    }
+    let start_index = cursor.start_index();
+    // Haven fork (D4): a known count is a floor, not the end. While the scan
+    // has not reached it (a paginated read), it bounds the scan as before.
+    // Once the scan reached it (a client resuming with the count it was
+    // given), the boundary is probed again from there, so a note written
+    // since at the next index (an own send's change) is found.
+    let floor = match cursor.total_n_notes {
+        Some(total) if start_index < total => return Ok((HashMap::new(), false)),
+        Some(total) => Some(total.max(start_index)),
+        None => None,
+    };
 
     let max_budget = boundary_budget(max_note_log_index);
     if !budget.consume(max_budget) {
         return Ok((HashMap::new(), true));
     }
 
-    let start_index = cursor.start_index();
     let max_bisect_steps: usize = max_note_log_index
         .try_into()
         .expect("max_note_log_index is a config value that must fit in usize");
@@ -78,9 +86,9 @@ pub async fn find_last_note_index<S: IViews>(
     )
     .await?
     else {
-        // Empty subchannel.
+        // Empty subchannel, or nothing past the floor.
         budget.reclaim(max_bisect_steps * COST_NOTE_PROBING);
-        cursor.total_n_notes = Some(0);
+        cursor.total_n_notes = Some(floor.unwrap_or(0));
         return Ok((cache, false));
     };
 
@@ -550,6 +558,92 @@ mod tests {
         assert!(!has_more);
         assert_eq!(cursor.total_n_notes, Some(1));
         assert_eq!(cursor.last_existing_index(), Some(0));
+    }
+
+    /// A cursor as a client resumes it: every note up to `count` read.
+    fn read_up_to(count: u64) -> SubchannelCursor {
+        SubchannelCursor {
+            last_note_index: count.checked_sub(1),
+            total_n_notes: Some(count),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_count_reached_probes_on_and_finds_new_notes() {
+        // The client read 5 notes (0..=4); 2 were written since (5, 6).
+        let backend = mock_with_notes(Some(6));
+        let channel_key = ck();
+        let mut cursor = read_up_to(5);
+        let budget = IoBudget::new(100);
+        let (cache, has_more) = find_last_note_index(
+            &backend,
+            &channel_key,
+            TK,
+            &mut cursor,
+            DEFAULT_MAX_LOG,
+            &budget,
+        )
+        .await
+        .unwrap();
+
+        assert!(!has_more);
+        assert_eq!(cursor.total_n_notes, Some(7));
+        assert!(cache.contains_key(&5) && cache.contains_key(&6));
+        assert!(!cache.contains_key(&4), "nothing below the floor re-read");
+    }
+
+    #[tokio::test]
+    async fn test_count_reached_nothing_new_keeps_the_count() {
+        let backend = mock_with_notes(Some(4));
+        let channel_key = ck();
+        let mut cursor = read_up_to(5);
+        let budget = IoBudget::new(100);
+        let (cache, has_more) = find_last_note_index(
+            &backend,
+            &channel_key,
+            TK,
+            &mut cursor,
+            DEFAULT_MAX_LOG,
+            &budget,
+        )
+        .await
+        .unwrap();
+
+        assert!(!has_more);
+        assert!(cache.is_empty());
+        assert_eq!(cursor.total_n_notes, Some(5), "the floor, not 0");
+        assert_eq!(cursor.last_existing_index(), Some(4));
+        // One probe batch, no bisection.
+        assert_eq!(budget.remaining(), 100 - (DEFAULT_MAX_LOG as usize + 1));
+    }
+
+    #[tokio::test]
+    async fn test_count_not_reached_bounds_the_scan_as_before() {
+        // Mid-pagination: the scan stopped at index 1 of a known count of 5.
+        let backend = mock_with_notes(Some(9));
+        let channel_key = ck();
+        let mut cursor = SubchannelCursor {
+            last_note_index: Some(1),
+            total_n_notes: Some(5),
+            ..Default::default()
+        };
+        let budget = IoBudget::new(100);
+        let (cache, has_more) = find_last_note_index(
+            &backend,
+            &channel_key,
+            TK,
+            &mut cursor,
+            DEFAULT_MAX_LOG,
+            &budget,
+        )
+        .await
+        .unwrap();
+
+        assert!(!has_more);
+        assert!(cache.is_empty());
+        assert_eq!(cursor.total_n_notes, Some(5));
+        assert_eq!(budget.remaining(), 100, "no probe");
     }
 
     #[tokio::test]
