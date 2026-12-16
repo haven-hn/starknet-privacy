@@ -100,6 +100,17 @@ fn validate_bound(
     Ok(())
 }
 
+/// Haven fork: `spent_indexes` is the service's answer, never a client's
+/// question. A client that sends a cursor back as it got it would otherwise
+/// have last page's answer echoed to it again, and read it as this page's.
+pub fn clear_spent_indexes(cursor: &mut DiscoveryCursor) {
+    for channel_cursor in cursor.channels.values_mut() {
+        for subchannel_cursor in channel_cursor.subchannels.values_mut() {
+            subchannel_cursor.spent_indexes = None;
+        }
+    }
+}
+
 /// Rejects cursors that exceed size limits.
 pub fn validate_cursor(
     cursor: &DiscoveryCursor,
@@ -492,6 +503,29 @@ mod tests {
         );
         cursor.channels.insert(Felt::ONE, channel_cursor);
         cursor
+    }
+
+    #[test]
+    fn test_clear_spent_indexes_drops_an_echoed_answer() {
+        let mut cursor = cursor_with_recheck(vec![1, 2]);
+        cursor
+            .channels
+            .get_mut(&Felt::ONE)
+            .unwrap()
+            .subchannels
+            .get_mut(&Felt::ONE)
+            .unwrap()
+            .spent_indexes = Some(vec![2]);
+
+        clear_spent_indexes(&mut cursor);
+
+        let subchannel = &cursor.channels[&Felt::ONE].subchannels[&Felt::ONE];
+        assert_eq!(subchannel.spent_indexes, None);
+        assert_eq!(
+            subchannel.recheck_indexes,
+            Some(vec![1, 2]),
+            "the question stays"
+        );
     }
 
     #[test]

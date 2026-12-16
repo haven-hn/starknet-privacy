@@ -21,8 +21,8 @@ use crate::api::types::{
     PreflightCheckRequest, PreflightCheckResponse, SyncRequestBase,
 };
 use crate::api::validators::{
-    validate_block_ref, validate_cursor, validate_history_cursor, validate_recipients,
-    validate_viewing_key,
+    clear_spent_indexes, validate_block_ref, validate_cursor, validate_history_cursor,
+    validate_recipients, validate_viewing_key,
 };
 use crate::api::AppState;
 use crate::chain_state::ChainState;
@@ -130,12 +130,14 @@ where
 // TODO: support filtering by tokens (see sdk)
 async fn incoming_sync_impl<B>(
     state: &AppState<B>,
-    request: IncomingSyncRequest,
+    mut request: IncomingSyncRequest,
 ) -> Result<IncomingSyncResponse, (StatusCode, ApiErrorResponse)>
 where
     B: StorageBackend + ChainState + Clone + Send + Sync + 'static,
     B::Snapshot: Clone + Send + Sync + 'static,
 {
+    // Haven fork: a cursor sent back as it came keeps last page's answer.
+    clear_spent_indexes(&mut request.base.cursor);
     let context = prepare_sync_context(&request.base, request.recipient_address, state).await?;
 
     debug!(
