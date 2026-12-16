@@ -219,6 +219,12 @@ pub struct IncomingSyncResponse {
     pub notes: Vec<DecryptedNote>,
     /// Updated cursor for continuation. Pass back as `cursor` in next request.
     pub cursor: DiscoveryCursor,
+    /// Haven fork: always `true`. Tells a client, from any answer, cold or
+    /// resumed, that a sent `total_n_notes` is a floor and that a subchannel's
+    /// `recheck_indexes` are answered in `spent_indexes`. Absent from older
+    /// images, so a client falls back to its full resumed read.
+    #[serde(default)]
+    pub tail_resume: bool,
 }
 
 /// Request body for POST /v1/sync/outgoing_state.

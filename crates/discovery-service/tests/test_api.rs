@@ -57,6 +57,9 @@ async fn test_incoming_sync_basic() {
 
     let response = indexer.incoming_sync(&request).await.unwrap();
 
+    // Haven fork: every answer tells the client the tail read is supported.
+    assert!(response.tail_resume, "the answer marks tail_resume");
+
     // block_ref is always present
     assert!(
         matches!(response.block_ref, BlockId::Hash(_)),

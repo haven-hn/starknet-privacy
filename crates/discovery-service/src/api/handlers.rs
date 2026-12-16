@@ -169,6 +169,7 @@ where
         subchannels: discovery_output.subchannels,
         notes: discovery_output.notes,
         cursor: discovery_output.cursor,
+        tail_resume: true,
     })
 }
 
