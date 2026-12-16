@@ -101,7 +101,17 @@ impl JsonRpcTransport for LimitedTransport {
         R: DeserializeOwned + Send,
     {
         let _permit = self.acquire_request_permit().await;
-        self.transport.send_request(method, params).await
+        // Haven fork: time each round trip (target `rpc_timing`, debug level).
+        let started = std::time::Instant::now();
+        let result = self.transport.send_request(method, params).await;
+        tracing::debug!(
+            target: "rpc_timing",
+            batch = 1usize,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            ok = result.is_ok(),
+            "rpc round trip"
+        );
+        result
     }
 
     async fn send_requests<R>(
@@ -112,7 +122,17 @@ impl JsonRpcTransport for LimitedTransport {
         R: AsRef<[ProviderRequestData]> + Send + Sync,
     {
         let _permit = self.acquire_request_permit().await;
-        self.transport.send_requests(requests).await
+        let batch = requests.as_ref().len();
+        let started = std::time::Instant::now();
+        let result = self.transport.send_requests(requests).await;
+        tracing::debug!(
+            target: "rpc_timing",
+            batch,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            ok = result.is_ok(),
+            "rpc round trip"
+        );
+        result
     }
 }
 
