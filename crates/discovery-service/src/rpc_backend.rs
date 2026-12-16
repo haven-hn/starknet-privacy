@@ -122,7 +122,20 @@ struct RpcBackendInner {
     head: RwLock<Option<ChainHead>>,
     max_batch_size: usize,
     event_page_size: usize,
+    /// Haven fork: without WS, the head fetched over RPC, reused for
+    /// `HEAD_TTL` so a burst of requests (the SDK's pagination POSTs, several
+    /// users) pays one `getBlockWithTxHashes(latest)`, not one each.
+    polled_head: moka::sync::Cache<(), ChainHead>,
+    /// Haven fork: block hash -> number, so a snapshot pinned to the hash of a
+    /// head already fetched (or the `block_ref` of a later page) does not fetch
+    /// the same block again. A hash names one block forever: entries never go stale.
+    block_numbers: moka::sync::Cache<Felt, u64>,
 }
+
+/// Haven fork: how long a head polled over RPC is reused. Starknet makes a
+/// block every few seconds; the WS indexer, when configured, keeps `head`
+/// fresher and takes precedence.
+const HEAD_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// RPC-based storage backend that reads from a StarkNet node via JSON-RPC.
 ///
@@ -165,6 +178,11 @@ impl RpcBackend {
                 head: RwLock::new(None),
                 max_batch_size: config.max_batch_size,
                 event_page_size: config.event_page_size,
+                polled_head: moka::sync::Cache::builder()
+                    .max_capacity(1)
+                    .time_to_live(HEAD_TTL)
+                    .build(),
+                block_numbers: moka::sync::Cache::new(10_000),
             }),
         })
     }
@@ -201,6 +219,12 @@ impl RpcBackend {
         if let BlockId::Number(n) = block_id {
             return Ok(n);
         }
+        // Haven fork: a hash already seen resolves without a round trip.
+        if let BlockId::Hash(hash) = block_id {
+            if let Some(n) = self.inner.block_numbers.get(&hash) {
+                return Ok(n);
+            }
+        }
         let block = self
             .inner
             .provider
@@ -208,7 +232,10 @@ impl RpcBackend {
             .await
             .map_err(|e| RpcBackendError::Request(e.to_string()))?;
         Ok(match block {
-            MaybePreConfirmedBlockWithTxHashes::Block(b) => b.block_number,
+            MaybePreConfirmedBlockWithTxHashes::Block(b) => {
+                self.inner.block_numbers.insert(b.block_hash, b.block_number);
+                b.block_number
+            }
             MaybePreConfirmedBlockWithTxHashes::PreConfirmedBlock(b) => b.block_number,
         })
     }
@@ -439,6 +466,10 @@ impl ChainState for RpcBackend {
         if let Some(head) = *self.inner.head.read().await {
             return Some(head);
         }
+        // Haven fork: reuse a head polled less than HEAD_TTL ago.
+        if let Some(head) = self.inner.polled_head.get(&()) {
+            return Some(head);
+        }
 
         // Fallback: fetch latest block via RPC when WS subscription hasn't
         // provided a head yet (e.g. WS not available on the node).
@@ -450,11 +481,20 @@ impl ChainState for RpcBackend {
             .ok()?;
 
         match block {
-            MaybePreConfirmedBlockWithTxHashes::Block(head) => Some(ChainHead {
-                block_number: head.block_number,
-                block_hash: head.block_hash,
-                timestamp: head.timestamp,
-            }),
+            MaybePreConfirmedBlockWithTxHashes::Block(head) => {
+                let head = ChainHead {
+                    block_number: head.block_number,
+                    block_hash: head.block_hash,
+                    timestamp: head.timestamp,
+                };
+                // The snapshot is pinned to this hash next; knowing its number
+                // spares `resolve_block_number` the same fetch.
+                self.inner
+                    .block_numbers
+                    .insert(head.block_hash, head.block_number);
+                self.inner.polled_head.insert((), head);
+                Some(head)
+            }
             MaybePreConfirmedBlockWithTxHashes::PreConfirmedBlock(_) => None,
         }
     }
@@ -466,10 +506,22 @@ impl ChainState for RpcBackend {
     async fn is_canonical(&self, block_hash: Felt) -> Result<bool, ChainStateError> {
         // Two round trips: a height addresses exactly one block, so hash ->
         // height -> hash decides canonicity where knowing the hash cannot.
+        // Haven fork: the hash of the current head (from WS or polled less than
+        // HEAD_TTL ago) is canonical by definition; no round trip.
+        if self
+            .known_head()
+            .await
+            .is_some_and(|head| head.block_hash == block_hash)
+        {
+            return Ok(true);
+        }
         let block = match self.block_by_id(BlockId::Hash(block_hash)).await? {
             Some(block) => block,
             None => return Ok(false),
         };
+        self.inner
+            .block_numbers
+            .insert(block.block_hash, block.block_number);
         // Except once the block is final: an L1-accepted block had its state
         // update finalized on Ethereum, so no reorg can replace it and the
         // second round trip cannot change the answer.
@@ -484,6 +536,14 @@ impl ChainState for RpcBackend {
 }
 
 impl RpcBackend {
+    /// Haven fork: the head known without a round trip (WS or the polled cache).
+    async fn known_head(&self) -> Option<ChainHead> {
+        if let Some(head) = *self.inner.head.read().await {
+            return Some(head);
+        }
+        self.inner.polled_head.get(&())
+    }
+
     /// Fetches the accepted block `block_id` addresses, or `None` when the node
     /// has no such block. A pre-confirmed block is `None`: it carries no hash.
     async fn block_by_id(
