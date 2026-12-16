@@ -12,9 +12,7 @@ use starknet_types_core::felt::Felt;
 use tracing::{debug, instrument, trace};
 
 use crate::discovery::incoming_channels::{discover_incoming_channels_paginated, IncomingChannel};
-use crate::discovery::notes::{
-    discover_notes_paginated, spent_among, take_recheck, DecryptedNote,
-};
+use crate::discovery::notes::{discover_notes_paginated, spent_among, take_recheck, DecryptedNote};
 use crate::discovery::subchannels::discover_subchannels_paginated;
 use crate::discovery::DiscoveryError;
 use crate::discovery::{ChannelCursor, CursorLimits, DiscoveryCursor, SubchannelCursor};
@@ -257,11 +255,9 @@ async fn process_subchannel<S: IViews>(
     };
     let spent = async {
         match &recheck {
-            Some(indexes) => {
-                spent_among(pool, channel_key, token, indexes, viewing_key)
-                    .await
-                    .map(Some)
-            }
+            Some(indexes) => spent_among(pool, channel_key, token, indexes, viewing_key)
+                .await
+                .map(Some),
             None => Ok(None),
         }
     };
@@ -587,6 +583,25 @@ mod tests {
             assert_eq!(result.cursor.recheck_indexes, Some(vec![0, 1, 2]));
             assert_eq!(result.cursor.spent_indexes, None);
             assert!(!result.cursor.note_discovery_complete);
+        }
+
+        /// The smallest budget the service runs with covers the largest
+        /// recheck a cursor may carry, so it is never put off page after page.
+        #[tokio::test]
+        async fn the_minimum_budget_covers_the_largest_recheck() {
+            use crate::discovery::{min_server_budget, notes::MAX_RECHECK_INDEXES};
+            let count = MAX_RECHECK_INDEXES as u64;
+            let backend = pool(count, &[7]);
+            let cursor = SubchannelCursor {
+                last_note_index: Some(count - 1),
+                total_n_notes: Some(count),
+                recheck_indexes: Some((0..count).collect()),
+                ..Default::default()
+            };
+            let budget = IoBudget::new(min_server_budget(30));
+            let result = run(&backend, cursor, &budget).await;
+            assert_eq!(result.cursor.recheck_indexes, None, "not put off");
+            assert_eq!(result.cursor.spent_indexes, Some(vec![7]));
         }
 
         #[tokio::test]

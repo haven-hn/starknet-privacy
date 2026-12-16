@@ -47,12 +47,18 @@ pub const COST_EVENTS_CHUNK: usize = 10;
 /// Minimum server budget to make progress through one step at each discovery level:
 /// fetch channel count, discover one channel, discover one subchannel (×2 for sentinel),
 /// probe note boundary, and scan 10 notes.
+///
+/// Haven fork: plus the largest recheck a subchannel may ask for
+/// ([`notes::MAX_RECHECK_INDEXES`]). A recheck is taken whole or put off to the
+/// next page, so a budget below it would put it off on every page and the
+/// client would page forever.
 pub fn min_server_budget(max_note_log_index: u32) -> usize {
     COST_NUM_CHANNELS
         + COST_CHANNEL_INFO
         + 2 * COST_SUBCHANNEL_INFO
         + last_note_index::boundary_budget(max_note_log_index)
         + 10 * COST_NOTE
+        + notes::MAX_RECHECK_INDEXES * COST_NOTE_PROBING
 }
 
 /// Errors that can occur during channel discovery.
