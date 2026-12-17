@@ -1628,6 +1628,34 @@ mod tests {
         assert!(registration.open_note_deposits.is_empty());
     }
 
+    /// Haven fork: the withdrawal scan covers only the gaps from the head down
+    /// to the oldest note block. Below it nothing is scanned; registration is
+    /// one storage read. A withdrawal under the oldest note (here also under
+    /// the registration) never appears, so a floor at the registration block
+    /// would sit below anything the scan reads.
+    #[tokio::test]
+    async fn nothing_below_the_oldest_note_is_scanned() {
+        let (backend, mut cursor) = FixtureBuilder::new()
+            .note(0, 10, TX_HASH_1)
+            .pubkey(ADDRESS, PUBKEY, 5, TX_HASH_REG)
+            .withdrawal(7, 3, TX_HASH_2)
+            .withdrawal(9, 8, Felt::from_hex_unchecked("0x1003"))
+            .build(Some(0));
+
+        let result = fetch_transactions(&backend, ADDRESS, &mut cursor, 10, &IoBudget::new(1000))
+            .await
+            .unwrap();
+
+        assert!(cursor.history_complete);
+        let blocks: Vec<u64> = result.iter().map(|tx| tx.block_number).collect();
+        assert_eq!(
+            blocks,
+            vec![10, 5],
+            "the note's block, then the registration"
+        );
+        assert!(result.iter().all(|tx| tx.withdrawals.is_empty()));
+    }
+
     #[tokio::test]
     async fn registration_not_appended_on_partial_scan() {
         let (backend, mut cursor) = FixtureBuilder::new()
