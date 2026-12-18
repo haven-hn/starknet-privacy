@@ -53,7 +53,7 @@ Precedence: env var > config file > code default.
 | Env var | Config path | Default |
 |---|---|---|
 | `RPC_URL` | `rpc.url` | `http://127.0.0.1:5050` |
-| `WS_URL` | `indexer.ws_url` | `ws://127.0.0.1:5050/ws` |
+| `WS_URL` | `indexer.ws_url` | — (indexer disabled; chain head read over RPC) |
 | `API_HOST` | `api.host` | `0.0.0.0:8080` (Docker) / `127.0.0.1:8080` (native) |
 | `RUST_LOG` | `logging.level` | `info` |
 | `SERVER_BUDGET` | `limits.server_budget` | `10000` |

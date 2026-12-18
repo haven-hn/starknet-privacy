@@ -54,6 +54,7 @@ impl IndexerError {
 
 /// Indexer that subscribes to Starknet new heads via WebSocket.
 pub struct Indexer<C: ChainState> {
+    ws_url: String,
     config: IndexerConfig,
     backoff: ExponentialBackoff,
     rx_shutdown: broadcast::Receiver<()>,
@@ -62,22 +63,27 @@ pub struct Indexer<C: ChainState> {
 
 impl<C: ChainState> Indexer<C> {
     /// Creates a new indexer with the given configuration, shutdown receiver, and chain state.
+    ///
+    /// Returns `None` when the config has no WebSocket URL: the indexer is disabled and the
+    /// chain head is read over RPC instead.
     pub fn new(
         config: IndexerConfig,
         rx_shutdown: broadcast::Receiver<()>,
         chain_state: C,
-    ) -> Self {
+    ) -> Option<Self> {
+        let ws_url = config.ws_url()?.to_owned();
         let backoff = ExponentialBackoffBuilder::default()
             .with_initial_interval(config.backoff_initial_interval)
             .with_max_interval(config.backoff_max_interval)
             .with_max_elapsed_time(config.backoff_max_elapsed_time)
             .build();
-        Self {
+        Some(Self {
+            ws_url,
             config,
             backoff,
             rx_shutdown,
             chain_state,
-        }
+        })
     }
 
     /// Outer loop: handles reconnection with exponential backoff.
@@ -121,9 +127,8 @@ impl<C: ChainState> Indexer<C> {
             return Ok(());
         }
 
-        info!("Connecting to {}", self.config.ws_url);
-        let stream =
-            TungsteniteStream::connect(&self.config.ws_url, self.config.connect_timeout).await?;
+        info!("Connecting to {}", self.ws_url);
+        let stream = TungsteniteStream::connect(&self.ws_url, self.config.connect_timeout).await?;
         info!("WebSocket connection established");
 
         let mut subscription = stream.subscribe_new_heads(ConfirmedBlockId::Latest).await?;

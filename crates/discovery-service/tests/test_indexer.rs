@@ -115,3 +115,49 @@ async fn test_reconnection_on_devnet_restart() {
     indexer.signal_shutdown().unwrap();
     indexer.wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn test_disabled_without_ws_url_serves_head_over_rpc() {
+    let devnet = DevnetClient::spawn(DevnetConfig::default()).expect("Failed to spawn devnet");
+    let mut indexer = IndexerClient::spawn(
+        BINARY,
+        IndexerSpawnConfig {
+            rpc_url: Some(devnet.rpc_url()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Failed to spawn indexer");
+
+    indexer
+        .wait_for_logs(
+            &["indexer disabled: WS_URL not set"],
+            DEFAULT_STARTUP_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    // The API comes up; the indexer task never does.
+    let err = indexer
+        .wait_for_logs(
+            &["API server listening", "Indexer started"],
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect_err("indexer must not start without WS_URL");
+    assert_eq!(err.to_string(), "Timeout waiting for: Indexer started");
+
+    // The chain head comes from the RPC fallback, so health still answers 200.
+    let resp = reqwest::Client::new()
+        .get(format!("http://{}/health", indexer.api_host()))
+        .send()
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp.status(), 200);
+
+    indexer.signal_shutdown().unwrap();
+    let status = tokio::time::timeout(DEFAULT_BLOCK_TIMEOUT, indexer.wait())
+        .await
+        .expect("Shutdown timed out")
+        .unwrap();
+    assert!(status.success());
+}

@@ -16,6 +16,8 @@ max_batch_size = 100
 event_page_size = 1024
 
 [indexer]
+# Omit ws_url (or leave WS_URL empty) to run without the WebSocket indexer;
+# the chain head is then read over RPC.
 ws_url = "ws://127.0.0.1:5050/ws"
 connect_timeout = 10
 backoff_initial_interval = 1

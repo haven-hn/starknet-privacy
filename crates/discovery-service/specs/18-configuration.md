@@ -35,7 +35,7 @@ max_batch_size = 100        # max storage slots per JSON-RPC batch request
 event_page_size = 1024      # max events per starknet_getEvents page (spec max: 1024)
 
 [indexer]
-ws_url = "ws://127.0.0.1:5050/ws"
+ws_url = "ws://127.0.0.1:5050/ws"  # unset or empty: indexer disabled
 connect_timeout = 10        # seconds
 backoff_initial_interval = 1
 backoff_max_interval = 60
@@ -74,7 +74,7 @@ These env vars override the corresponding config file values at runtime:
 | Env var | Config path | Default |
 |---|---|---|
 | `RPC_URL` | `rpc.url` | `http://127.0.0.1:5050` |
-| `WS_URL` | `indexer.ws_url` | `ws://127.0.0.1:5050/ws` |
+| `WS_URL` | `indexer.ws_url` | — (indexer disabled) |
 | `API_HOST` | `api.host` | `127.0.0.1:8080` |
 | `RUST_LOG` | `logging.level` | `info` |
 | `LOG_FORMAT` | `logging.format` | `text` (accepts `text` or `json`, case-insensitive) |
@@ -83,6 +83,8 @@ These env vars override the corresponding config file values at runtime:
 | `TLS_KEY_PATH` | `api.tls.key_path` | — (TLS disabled) |
 
 Both `TLS_CERT_PATH` and `TLS_KEY_PATH` must be set together. Setting only one is a configuration error.
+
+**Indexer:** the WebSocket new-heads indexer runs only when `indexer.ws_url` resolves to a non-empty value. With `WS_URL` unset or empty (and no `ws_url` in the file) the service logs `indexer disabled: WS_URL not set` once at startup and reads the chain head over RPC (`rpc.url`). An empty `WS_URL` also disables an indexer configured in the file.
 
 RPC pool settings, indexer timeouts, and validation limits (except server budget) have no env var — configurable only via file.
 

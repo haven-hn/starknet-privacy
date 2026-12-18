@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use discovery_service::api::ApiServer;
 use discovery_service::config::{LogFormat, ServiceConfig};
-use discovery_service::indexer::Indexer;
+use discovery_service::indexer::{Indexer, IndexerError};
 use discovery_service::rpc_backend::RpcBackend;
 use discovery_service::shutdown::Shutdown;
 use tokio::task::JoinHandle;
@@ -98,7 +98,7 @@ async fn main() {
         }
     };
 
-    let mut indexer = Indexer::new(indexer_config, shutdown.subscribe(), rpc_backend.clone());
+    let indexer = Indexer::new(indexer_config, shutdown.subscribe(), rpc_backend.clone());
     let mut api_server = ApiServer::new(
         api_server_config,
         shutdown.subscribe(),
@@ -107,7 +107,13 @@ async fn main() {
         ohttp_config,
     );
 
-    let indexer_handle = tokio::spawn(async move { indexer.run().await });
+    let indexer_handle = match indexer {
+        Some(mut indexer) => tokio::spawn(async move { indexer.run().await }),
+        None => {
+            info!("indexer disabled: WS_URL not set");
+            tokio::spawn(async { Ok::<(), IndexerError>(()) })
+        }
+    };
     let api_server_handle = tokio::spawn(async move { api_server.run().await });
 
     let shutdown_handle = tokio::spawn(async move { shutdown.run().await });

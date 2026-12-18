@@ -61,9 +61,14 @@ impl IndexerClient {
         let api_host = format!("127.0.0.1:{}", port);
 
         let mut cmd = Command::new(binary);
-        cmd.env("WS_URL", &config.ws_url)
-            .env("API_HOST", &api_host)
+        cmd.env("API_HOST", &api_host)
             .stderr(std::process::Stdio::piped());
+        // An empty `ws_url` leaves WS_URL unset, which disables the indexer.
+        if config.ws_url.is_empty() {
+            cmd.env_remove("WS_URL");
+        } else {
+            cmd.env("WS_URL", &config.ws_url);
+        }
 
         if let Some(rpc_url) = &config.rpc_url {
             cmd.env("RPC_URL", rpc_url);

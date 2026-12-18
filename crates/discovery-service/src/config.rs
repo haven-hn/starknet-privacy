@@ -96,7 +96,9 @@ impl Default for RpcConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct IndexerConfig {
-    pub ws_url: String,
+    /// WebSocket endpoint for the new-heads subscription. Unset or blank disables the indexer;
+    /// the chain head is then read over RPC.
+    pub ws_url: Option<String>,
     #[serde(deserialize_with = "deserialize_secs")]
     pub connect_timeout: Duration,
     #[serde(deserialize_with = "deserialize_secs")]
@@ -111,12 +113,22 @@ pub struct IndexerConfig {
 impl Default for IndexerConfig {
     fn default() -> Self {
         Self {
-            ws_url: "ws://127.0.0.1:5050/ws".to_string(),
+            ws_url: None,
             connect_timeout: Duration::from_secs(10),
             backoff_initial_interval: Duration::from_secs(1),
             backoff_max_interval: Duration::from_secs(60),
             backoff_max_elapsed_time: None,
         }
+    }
+}
+
+impl IndexerConfig {
+    /// The WebSocket URL to subscribe to, or `None` when the indexer is disabled.
+    pub fn ws_url(&self) -> Option<&str> {
+        self.ws_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
     }
 }
 
@@ -274,7 +286,7 @@ impl ServiceConfig {
             self.rpc.url = v;
         }
         if let Ok(v) = std::env::var("WS_URL") {
-            self.indexer.ws_url = v;
+            self.indexer.ws_url = Some(v);
         }
         if let Ok(v) = std::env::var("API_HOST") {
             self.api.host = v;
@@ -440,7 +452,53 @@ mod tests {
         let rpc_defaults = RpcConfig::default();
         assert_eq!(config.rpc.url, rpc_defaults.url);
         let idx_defaults = IndexerConfig::default();
-        assert_eq!(config.indexer.ws_url, idx_defaults.ws_url);
+        assert_eq!(config.indexer.ws_url(), idx_defaults.ws_url());
+        assert_eq!(config.indexer.ws_url(), None);
+    }
+
+    #[test]
+    fn test_indexer_disabled_without_ws_url() {
+        with_locked_env(|| {
+            // SAFETY: env access is serialized by `ENV_LOCK`.
+            unsafe { std::env::remove_var("WS_URL") };
+            let mut config = ServiceConfig::default();
+            config.apply_env_overrides().unwrap();
+            let (_, idx, _, _) = config.build_configs();
+            assert_eq!(idx.ws_url(), None);
+        });
+    }
+
+    #[test]
+    fn test_indexer_disabled_with_empty_ws_url() {
+        with_locked_env(|| {
+            for empty in ["", "   "] {
+                // SAFETY: env access is serialized by `ENV_LOCK`.
+                unsafe { std::env::set_var("WS_URL", empty) };
+                let mut config = ServiceConfig::default();
+                config.indexer.ws_url = Some("ws://from-file:5050/ws".to_string());
+                config.apply_env_overrides().unwrap();
+                let (_, idx, _, _) = config.build_configs();
+                assert_eq!(
+                    idx.ws_url(),
+                    None,
+                    "WS_URL={empty:?} must disable the indexer"
+                );
+            }
+            unsafe { std::env::remove_var("WS_URL") };
+        });
+    }
+
+    #[test]
+    fn test_indexer_enabled_with_ws_url() {
+        with_locked_env(|| {
+            // SAFETY: env access is serialized by `ENV_LOCK`.
+            unsafe { std::env::set_var("WS_URL", "ws://node:9545/ws") };
+            let mut config = ServiceConfig::default();
+            config.apply_env_overrides().unwrap();
+            let (_, idx, _, _) = config.build_configs();
+            assert_eq!(idx.ws_url(), Some("ws://node:9545/ws"));
+            unsafe { std::env::remove_var("WS_URL") };
+        });
     }
 
     #[test]
@@ -475,7 +533,7 @@ server_budget = 50
         let config = ServiceConfig::load(f.path()).unwrap();
         assert_eq!(config.rpc.url, "http://rpc:5050");
         assert_eq!(config.rpc.max_concurrent_requests, 20);
-        assert_eq!(config.indexer.ws_url, "ws://ws:5050/ws");
+        assert_eq!(config.indexer.ws_url(), Some("ws://ws:5050/ws"));
         assert_eq!(config.indexer.connect_timeout, Duration::from_secs(5));
         assert_eq!(config.api.host, "0.0.0.0:9090");
         assert_eq!(config.api.health_max_lag_secs, 10);
@@ -557,7 +615,7 @@ host = "127.0.0.1:8080"
         );
 
         let idx_defaults = IndexerConfig::default();
-        assert_eq!(idx.ws_url, idx_defaults.ws_url);
+        assert_eq!(idx.ws_url(), idx_defaults.ws_url());
         assert_eq!(idx.connect_timeout, idx_defaults.connect_timeout);
 
         let api_defaults = ApiServerConfig::default();
