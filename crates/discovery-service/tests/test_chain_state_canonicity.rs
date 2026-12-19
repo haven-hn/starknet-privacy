@@ -62,6 +62,10 @@ struct MockNode {
     l1_accepted_block_numbers: Vec<u64>,
     /// When set, every call fails with this JSON-RPC error code.
     error_code: Option<i64>,
+    /// Haven fork (HVN-874): 1-based arrival numbers of the calls answered with
+    /// `BlockNotFound` whatever they ask, as a node behind the others in a
+    /// load-balanced pool does until it imports the block.
+    lagging_requests: Vec<usize>,
     n_block_requests: AtomicUsize,
 }
 
@@ -86,7 +90,7 @@ impl MockNode {
 }
 
 async fn handle_jsonrpc(State(node): State<Arc<MockNode>>, Json(body): Json<Value>) -> Json<Value> {
-    node.n_block_requests.fetch_add(1, Ordering::SeqCst);
+    let arrival = node.n_block_requests.fetch_add(1, Ordering::SeqCst) + 1;
 
     let request_id = body.get("id").cloned().unwrap_or(Value::Null);
     assert_eq!(
@@ -124,6 +128,8 @@ async fn handle_jsonrpc(State(node): State<Arc<MockNode>>, Json(body): Json<Valu
             .then_some(requested_number)
         }
     };
+
+    let block_number = block_number.filter(|_| !node.lagging_requests.contains(&arrival));
 
     let block = match block_number {
         None => {
@@ -323,8 +329,63 @@ async fn test_unknown_hash_is_not_canonical() {
     assert!(!backend.is_canonical(UNKNOWN_HASH).await.unwrap());
     assert_eq!(
         node.n_block_requests(),
-        1,
-        "a hash the node does not know needs no second call"
+        3,
+        "a hash the node does not know is asked again twice (HVN-874), then needs no height lookup"
+    );
+}
+
+/// Haven fork (HVN-874): the node that answers the hash lookup has not imported
+/// the block yet; asked again, it has. A lagging node is not a reorg.
+#[tokio::test]
+async fn test_hash_unknown_to_a_lagging_node_is_still_canonical() {
+    let (backend, node) = spawn_backend(MockNode {
+        canonical_blocks: vec![BlockAtHeight {
+            block_number: ORPHANED_BLOCK_NUMBER,
+            block_hash: REPLACEMENT_HASH,
+        }],
+        addressable_blocks: vec![BlockAtHeight {
+            block_number: ORPHANED_BLOCK_NUMBER,
+            block_hash: REPLACEMENT_HASH,
+        }],
+        lagging_requests: vec![1],
+        ..Default::default()
+    })
+    .await;
+
+    assert!(
+        backend.is_canonical(REPLACEMENT_HASH).await.unwrap(),
+        "a node that has not imported the block yet must not report a reorg"
+    );
+    assert_eq!(
+        node.n_block_requests(),
+        3,
+        "the hash lookup twice, then the height lookup"
+    );
+}
+
+/// Haven fork (HVN-874): the height lookup lands on a node behind the one that
+/// answered the hash lookup.
+#[tokio::test]
+async fn test_height_unknown_to_a_lagging_node_is_still_canonical() {
+    let (backend, node) = spawn_backend(MockNode {
+        canonical_blocks: vec![BlockAtHeight {
+            block_number: ORPHANED_BLOCK_NUMBER,
+            block_hash: REPLACEMENT_HASH,
+        }],
+        addressable_blocks: vec![BlockAtHeight {
+            block_number: ORPHANED_BLOCK_NUMBER,
+            block_hash: REPLACEMENT_HASH,
+        }],
+        lagging_requests: vec![2, 3],
+        ..Default::default()
+    })
+    .await;
+
+    assert!(backend.is_canonical(REPLACEMENT_HASH).await.unwrap());
+    assert_eq!(
+        node.n_block_requests(),
+        4,
+        "the hash lookup once, the height lookup three times"
     );
 }
 

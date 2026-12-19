@@ -63,13 +63,21 @@ impl From<RpcBackendError> for StorageError {
     }
 }
 
-/// Haven fork: round trips a throttled request gets in all, the first included.
+/// Haven fork: round trips a throttled request, or one the node has no block
+/// for yet, gets in all, the first included.
 const MAX_ATTEMPTS: usize = 3;
 
 /// Haven fork: the wait before the second attempt on an endpoint already
 /// tried; it doubles each time, with jitter (half of it, plus a random part
 /// of the other half), so callers throttled together do not come back together.
 const BACKOFF_BASE: Duration = Duration::from_millis(200);
+
+/// Haven fork (HVN-874): the wait before reading again a block the node did not
+/// have; it doubles each time (250 ms, then 500 ms), plus a random part of up
+/// to a quarter of it. Alchemy load-balances: the head comes from one node, a
+/// read pinned to its hash may land on another that has not imported the block
+/// yet. Measured 18/12/2026: the same read 0.23 s later found it.
+const BLOCK_WAIT_BASE: Duration = Duration::from_millis(250);
 
 /// Haven fork: one endpoint of the list (one Alchemy key), with its own cap on
 /// the round trips in flight.
@@ -95,6 +103,11 @@ struct Endpoint {
 /// stays on the endpoint its scan started on ([`PINNED_ENDPOINT`]), since its
 /// continuation token means nothing elsewhere. Only the throttled items of a
 /// batch are sent again.
+///
+/// Haven fork (HVN-874): a `BlockNotFound` answer to a request that names a
+/// block by hash or number ([`misses_its_block`]) is sent again the same way,
+/// after [`BLOCK_WAIT_BASE`], with one log line per retry saying whether the
+/// block was found.
 struct LimitedTransport {
     endpoints: Vec<Endpoint>,
     next: AtomicUsize,
@@ -164,11 +177,24 @@ impl LimitedTransport {
     }
 
     /// Where attempt `attempt + 1` goes after `index` throttled attempt
-    /// `attempt`, waiting first when that endpoint was already tried.
-    async fn after_throttle(&self, pinned: Option<usize>, index: usize, attempt: usize) -> usize {
+    /// `attempt` (or answered it without the block it names, `block_missing`),
+    /// waiting first when that endpoint was already tried, and always when the
+    /// block was missing: the node needs time to import it.
+    async fn before_retry(
+        &self,
+        pinned: Option<usize>,
+        index: usize,
+        attempt: usize,
+        block_missing: bool,
+    ) -> usize {
         let count = self.endpoints.len();
         let next = pinned.unwrap_or((index + 1) % count);
-        if pinned.is_some() || attempt >= count {
+        if block_missing {
+            let wait = BLOCK_WAIT_BASE * (1u32 << (attempt - 1));
+            let quarter = wait.as_millis() as u64 / 4;
+            let jitter = RandomState::new().hash_one(attempt) % (quarter + 1);
+            tokio::time::sleep(wait + Duration::from_millis(jitter)).await;
+        } else if pinned.is_some() || attempt >= count {
             let backoff = BACKOFF_BASE * (1u32 << (attempt - 1));
             let half = backoff.as_millis() as u64 / 2;
             let jitter = RandomState::new().hash_one(attempt) % (half + 1);
@@ -184,6 +210,65 @@ impl LimitedTransport {
 /// each throttled item of a batch).
 fn is_throttled(error: &JsonRpcError) -> bool {
     error.code == 429 || error.message.contains("compute units per second")
+}
+
+/// Haven fork (HVN-874): Starknet JSON-RPC error 24, `BlockNotFound`.
+const BLOCK_NOT_FOUND: i64 = 24;
+
+/// Haven fork (HVN-874): `error` says the node has no block `params` names by
+/// hash or number. A node behind the others of a load-balanced pool answers so
+/// until it imports the block; a block named only by tag is not that case.
+fn misses_its_block<P: Serialize + ?Sized>(error: &JsonRpcError, params: &P) -> bool {
+    error.code == BLOCK_NOT_FOUND
+        && serde_json::to_value(params).is_ok_and(|params| names_a_block(&params))
+}
+
+/// Whether a request's params name a block by hash or number: a `block_id`,
+/// `from_block` or `to_block` that is `{"block_hash": ..}` or
+/// `{"block_number": ..}` (a tag is a bare string).
+fn names_a_block(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let is_block_id = matches!(key.as_str(), "block_id" | "from_block" | "to_block")
+                && value.as_object().is_some_and(|id| {
+                    id.contains_key("block_hash") || id.contains_key("block_number")
+                });
+            is_block_id || names_a_block(value)
+        }),
+        serde_json::Value::Array(items) => items.iter().any(names_a_block),
+        _ => false,
+    }
+}
+
+/// Haven fork (HVN-874): the wire name of `method` (`starknet_getStorageAt`).
+fn method_name(method: JsonRpcMethod) -> String {
+    serde_json::to_value(method)
+        .ok()
+        .and_then(|name| name.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Haven fork (HVN-874): one line per round trip sent again because the node
+/// had no block, saying whether this time it had.
+fn log_block_retry(method: &str, attempt: usize, missed: usize, still_missing: usize) {
+    if still_missing == 0 {
+        tracing::info!(
+            method,
+            attempt,
+            missed,
+            resolved = true,
+            "BlockNotFound: read again, block found"
+        );
+    } else {
+        tracing::warn!(
+            method,
+            attempt,
+            missed,
+            still_missing,
+            resolved = false,
+            "BlockNotFound: read again, block still missing"
+        );
+    }
 }
 
 /// Haven fork: a `reqwest` error prints the URL it failed on, and the URL of
@@ -211,6 +296,7 @@ impl JsonRpcTransport for LimitedTransport {
         let pinned = Self::pinned();
         let mut endpoint = pinned;
         let mut attempt = 1;
+        let mut block_missing = false;
         loop {
             let (index, permit) = self.acquire(endpoint).await;
             // Haven fork: time each round trip (target `rpc_timing`, debug level).
@@ -225,23 +311,33 @@ impl JsonRpcTransport for LimitedTransport {
                 &result,
                 Ok(JsonRpcResponse::Error { error, .. }) if is_throttled(error)
             );
+            let missing = matches!(
+                &result,
+                Ok(JsonRpcResponse::Error { error, .. }) if misses_its_block(error, &params)
+            );
             tracing::debug!(
                 target: "rpc_timing",
                 batch = 1usize,
                 endpoint = index,
                 attempt,
                 elapsed_ms = started.elapsed().as_millis() as u64,
-                ok = result.is_ok() && !throttled,
+                ok = result.is_ok() && !throttled && !missing,
                 throttled,
+                block_missing = missing,
                 "rpc round trip"
             );
-            if !throttled || attempt == MAX_ATTEMPTS {
-                if !throttled && result.is_ok() {
+            // A throttled retry says nothing about the block yet.
+            if block_missing && !throttled {
+                log_block_retry(&method_name(method), attempt, 1, usize::from(missing));
+            }
+            if !(throttled || missing) || attempt == MAX_ATTEMPTS {
+                if !(throttled || missing) && result.is_ok() {
                     Self::pin(index);
                 }
                 return result;
             }
-            endpoint = Some(self.after_throttle(pinned, index, attempt).await);
+            block_missing = missing || (throttled && block_missing);
+            endpoint = Some(self.before_retry(pinned, index, attempt, missing).await);
             attempt += 1;
         }
     }
@@ -257,10 +353,11 @@ impl JsonRpcTransport for LimitedTransport {
         let pinned = Self::pinned();
         let mut endpoint = pinned;
         // Haven fork: the latest answer to each request; only the throttled
-        // ones go out again.
+        // ones, and those the node had no block for (HVN-874), go out again.
         let mut answers: Vec<Option<JsonRpcResponse<serde_json::Value>>> =
             vec![None; requests.len()];
         let mut pending: Vec<usize> = (0..requests.len()).collect();
+        let mut missing: Vec<usize> = Vec::new();
         let mut attempt = 1;
         loop {
             let batch: Vec<ProviderRequestData> =
@@ -301,12 +398,30 @@ impl JsonRpcTransport for LimitedTransport {
             for (&i, answer) in pending.iter().zip(answered) {
                 answers[i] = Some(answer);
             }
+            let missed = std::mem::take(&mut missing);
+            missing = pending
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    matches!(
+                        &answers[i],
+                        Some(JsonRpcResponse::Error { error, .. })
+                            if misses_its_block(error, &requests[i])
+                    )
+                })
+                .collect();
             pending.retain(|&i| {
                 matches!(
                     &answers[i],
                     Some(JsonRpcResponse::Error { error, .. }) if is_throttled(error)
-                )
+                ) || missing.contains(&i)
             });
+            if !missed.is_empty() {
+                // An item throttled this time counts as still missing: its
+                // block is not known to be there yet.
+                let still_missing = missed.iter().filter(|i| pending.contains(i)).count();
+                log_block_retry("batch", attempt, missed.len(), still_missing);
+            }
             tracing::debug!(
                 target: "rpc_timing",
                 batch = batch.len(),
@@ -314,8 +429,9 @@ impl JsonRpcTransport for LimitedTransport {
                 attempt,
                 elapsed_ms,
                 ok = pending.is_empty(),
-                throttled = !pending.is_empty(),
-                throttled_items = pending.len(),
+                throttled = pending.len() > missing.len(),
+                throttled_items = pending.len() - missing.len(),
+                block_missing_items = missing.len(),
                 "rpc round trip"
             );
             if pending.is_empty() {
@@ -325,7 +441,10 @@ impl JsonRpcTransport for LimitedTransport {
             if attempt == MAX_ATTEMPTS {
                 break;
             }
-            endpoint = Some(self.after_throttle(pinned, index, attempt).await);
+            endpoint = Some(
+                self.before_retry(pinned, index, attempt, !missing.is_empty())
+                    .await,
+            );
             attempt += 1;
         }
         Ok(answers.into_iter().flatten().collect())
